@@ -1,0 +1,27 @@
+# Pinned to what the pipeline was validated with (Python 3.14, macOS arm64).
+# Pose (RTMPose via ONNX). On Linux/CUDA servers swap onnxruntime for onnxruntime-gpu; pose_backend.COREML_PROVIDERS
+# falls back to CPU automatically when CoreML isn't there.
+rtmlib==0.0.16
+onnxruntime==1.32.0
+opencv-python==4.13.0.92
+
+# LSTM + metrics
+torch==2.12.0
+numpy==2.4.6
+scipy==1.17.1
+pandas==2.3.3
+scikit-learn==1.9.0
+matplotlib==3.11.0
+
+# Experiment tracking (training / evaluate_events.py only)
+mlflow==3.14.0
+
+# RAG / report
+anthropic==0.120.0
+sentence-transformers==5.6.1
+rank-bm25==0.2.2
+SQLAlchemy==2.0.51
+psycopg2==2.9.12
+beautifulsoup4==4.15.0
+lxml==6.1.1
+python-dotenv==1.2.2

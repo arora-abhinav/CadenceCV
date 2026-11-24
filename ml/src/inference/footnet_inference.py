@@ -8,12 +8,14 @@ import numpy as np
 from utils.obtain_metrics import configure_data, compute_all_metrics
 # Same YOLO -> normalised -> side corrected keypoints the SVM inference uses
 from utils.normalised_keypoints import load_corrected_keypoints
+#which pose model made the keypoints. LSTM weights + scaler are kept per backend since the features shift between models
+from utils.pose_backend import POSE_BACKEND, ROOT
 import pickle
 from torch.utils.data import DataLoader
 import cv2
 
-weights_dir = "/Users/abhinavarora/Desktop/CadenceCV/ml/weights"
-test_video_dir = "/Users/abhinavarora/Desktop/CadenceCV/Videos/Video18.mp4"
+weights_dir = os.path.join(ROOT, "ml/weights")
+test_video_dir = os.path.join(ROOT, "Videos/Video18.mp4")
 
 #The threshold the LSTM was actually validated at (footnet_model.py's eval + the head to head vs the SVM).
 #The old 0.65 here was never tested anywhere
@@ -51,17 +53,19 @@ def build_frame_by_frame_data(normalised_kpts, valid_frames):
     return results
 
 
-def run_inference(frame_by_frame_data):
+#weights_backend = which pose model's keypoints the LSTM was TRAINED on. Normally the same as the keypoints going in,
+#but keeping it separate lets the old YOLO trained weights get run on RTMPose keypoints as a no-retrain baseline
+def run_inference(frame_by_frame_data, weights_backend=POSE_BACKEND):
     #Loading the model:
     model = LSTM_custom(input_size=5, hidden_size=32, num_layers=1, num_classes=1)
-    model.load_state_dict(torch.load("/Users/abhinavarora/Desktop/CadenceCV/ml/weights/footnet_lstm_best.pth", weights_only=True))
+    model.load_state_dict(torch.load(os.path.join(weights_dir, f"footnet_lstm_best_{weights_backend}.pth"), weights_only=True))
     model.eval()
 
     # frame_by_frame_data is already computed upstream (YOLO has already run in main.py).
     # Accepting it as a parameter means YOLO is never re-triggered by importing this file.
 
     #Loading mean and std from pickle file
-    with open("/Users/abhinavarora/Desktop/CadenceCV/ml/weights/scaler_means_and_dev.pkl", "rb") as file:
+    with open(os.path.join(weights_dir, f"scaler_means_and_dev_{weights_backend}.pkl"), "rb") as file:
         data = pickle.load(file)
 
     means = data["Means"]
@@ -187,15 +191,15 @@ def enforce_same_leg_spacing(events, keep_first, gap_frac=0.4):
 #The whole LSTM pipeline for one video: YOLO keypoints (cached) -> FootNet features -> LSTM -> gait events.
 #Returns the same things svm_inference.py used to hand to inference_metrics.py, so calculate_metrics doesnt change:
 #the event dicts are {real frame: "l"/"r"} which is the format obtain_which_leg produced for the SVMs
-def run_video_inference(video_dir=test_video_dir):
-    #Own cache per video so it never clashes with the SVM's normalised_keypoints.pkl
+def run_video_inference(video_dir=test_video_dir, backend=POSE_BACKEND, weights_backend=None):
+    #Own cache per video AND per pose model, so it never clashes with the SVM's normalised_keypoints.pkl or the other backend
     video_name = os.path.splitext(os.path.basename(video_dir))[0]
-    kpts_path = os.path.join(weights_dir, f"normalised_keypoints_{video_name}.pkl")
-    results = load_corrected_keypoints(video_dir, kpts_path)
+    kpts_path = os.path.join(weights_dir, f"normalised_keypoints_{backend}_{video_name}.pkl")
+    results = load_corrected_keypoints(video_dir, kpts_path, backend)
     valid_frames = results["Valid Frames"]
 
     frame_by_frame_data = build_frame_by_frame_data(results["Normalised Keypoints"], valid_frames)
-    strikefoot_frames, toe_off_frames, frame_to_pred_dict, frame_to_prob_dict = run_inference(frame_by_frame_data)
+    strikefoot_frames, toe_off_frames, frame_to_pred_dict, frame_to_prob_dict = run_inference(frame_by_frame_data, weights_backend or backend)
 
     #(side, frame) tuples -> {frame: "l"/"r"}
     d_frame_preds_legs_indices = {f: side.lower() for (side, f) in strikefoot_frames}
@@ -218,14 +222,9 @@ def visualise_strike_foot_frames(video_dir, strikefoot_frames):
 
 
 if __name__ == "__main__":
-    # Standalone test: loads cached YOLO output produced by main.py and runs LSTM inference.
-    # To regenerate the cache (or run on a new video), run main.py first.
-    cache_path = "/Users/abhinavarora/Desktop/CadenceCV/ml/data/keypoints_cache.pkl"
-    with open(cache_path, "rb") as f:
-        cache = pickle.load(f)
-    frame_by_frame_data = cache["frame_by_frame_data"]
-
-    strikefoot_frames, toe_off_frames, frame_to_pred_dict, frame_to_prob_dict = run_inference(frame_by_frame_data)
-    visualise_strike_foot_frames("/Users/abhinavarora/Desktop/CadenceCV/Videos/Video17.mp4", strikefoot_frames)
-    print(f"Strikefoot frames: {strikefoot_frames}")
-    print(f"Toe off frames: {toe_off_frames}")
+    #Standalone test on the default video. Uses (or builds) the per video keypoint cache in ml/weights
+    d_frames, u_frames, cap, valid_frames, _ = run_video_inference(test_video_dir)
+    cap.release()
+    print(f"Strikefoot frames: {d_frames}")
+    print(f"Toe off frames: {u_frames}")
+    visualise_strike_foot_frames(test_video_dir, [(side.upper(), f) for f, side in d_frames.items()])

@@ -9,12 +9,17 @@ import sys
 import matplotlib.pyplot as plt
 from enum import Enum
 import json
-sys.path.append("/Users/abhinavarora/Desktop/CadenceCV/ml/src")
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from utils.numpy_encoder import NumpyEncoder
-#Same 5 things svm_inference.py used to export, so nothing in calculate_metrics has to change.
-#The SVM version is still there in svm_inference.py if a comparison is needed
+from utils.pose_backend import ROOT
+#run_video_inference hands back the same 5 things svm_inference.py used to export, so calculate_metrics didnt change.
+#It used to be CALLED right here at import, which meant importing this file ran the whole pipeline. analyse_video()
+#at the bottom does it now, so the backend can import this and call it per upload
 from footnet_inference import run_video_inference
-d_frame_preds_legs_indices, u_frame_preds_legs_indices, cap, valid_frames, non_normal_kpts = run_video_inference()
+
+#Flip to True to get the knee flexion timing plots back (theyre blocking matplotlib windows, so off by default)
+DEBUG_PLOTS = False
 
 class unit(Enum):
     M = 1
@@ -87,12 +92,16 @@ def diagnose_knee_flexion_timing(detected_frames, strikes_left, strikes_right,
 
 #Clauclating the average time in air per gait cycle and average time in ground contact
 #kpts is NOT normalised
-def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, detected_frames, cap: cv2.VideoCapture, kpts:torch.Tensor, shin_bone_measurement, height, mass=None):
+def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, detected_frames, cap: cv2.VideoCapture, kpts:torch.Tensor, shin_bone_measurement, height, mass=None, speed_kmh=None):
     """
     shin_bone_measurement and height MUST be in meters
     mass is in kg and is optional - its only needed for the stiffness/force stuff (Morin's method). Everything
     else works without it since i kept those calibration-free on purpose
+    speed_kmh is the runner's STATED treadmill speed (optional). On a treadmill the body doesnt travel, so distance
+    per stride can't come off the video - it has to be belt speed x stride time. Without it stride length, speed,
+    vertical ratio and leg stiffness come back as None instead of a made up number
     """
+    warnings = []
 
     duration = cap.get(cv2.CAP_PROP_FRAME_COUNT)/cap.get(cv2.CAP_PROP_FPS)
     flight_times = []
@@ -114,8 +123,7 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
 
     detected_frame_count = len(detected_frames)
 
-    #Cadence is the steps per second
-    cadence = len(strikefoot_frames) / duration * (detected_frame_count/int(actual_frame_count))
+    #(cadence is worked out further down, once fps is known)
 
     def smooth_keypoints(kpts, strikefoot_frames):
         k = np.array(kpts.tolist()) if hasattr(kpts, "tolist") else np.array(kpts, dtype=float)
@@ -153,12 +161,32 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         right_heel_arr.append(k[20])
         left_shoulder_arr.append(k[5])
         right_shoulder_arr.append(k[6])
-        left_heel_kpt_arr.append(k[17])
-        right_heel_kpt_arr.append(k[18])
-        left_toe_kpt_arr.append(k[19])
-        right_toe_kpt_arr.append(k[20])
+        #17/18 = L/R big toe, 19/20 = L/R heel (pose_backend's 21 slot layout). These used to be the other way round,
+        #which flipped the sign of the foot strike angle (heel strikers came out as forefoot strikers)
+        left_heel_kpt_arr.append(k[19])
+        right_heel_kpt_arr.append(k[20])
+        left_toe_kpt_arr.append(k[17])
+        right_toe_kpt_arr.append(k[18])
 
     fps = actual_frame_count / duration
+
+    #Cadence (steps per second) = fps / the typical gap between consecutive strikes. This used to be strikes/duration
+    #MULTIPLIED by detected/actual frames, which drags cadence DOWN whenever the runner is missed on some frames
+    #(should have divided). The median gap also shrugs off a missed or doubled strike, and the clip's lead in/out
+    #(before the first / after the last strike) doesnt count as time with no steps
+    step_gaps = np.diff(np.sort(strikefoot_frames))
+    cadence = fps / np.median(step_gaps) if len(step_gaps) else 0
+    if len(strikefoot_frames) < 6:
+        warnings.append(f"Only {len(strikefoot_frames)} foot strikes were found, so every average here rests on very few steps.")
+    if cadence and cadence * 60 < 120:
+        warnings.append(f"Cadence came out at {cadence * 60:.0f} steps/min, far below any running pace. The video is "
+                        "probably slow motion (or walking), so every timing metric is off by the slow motion factor.")
+
+    #Which way the runner is going, from the forward trunk lean (shoulders sit ahead of the hips), same trick
+    #compute_all_metrics uses. +1 = running towards +x in the image. Needed so "in front of" means in front
+    mid_shoulder_x = (np.array(left_shoulder_arr)[:, 0] + np.array(right_shoulder_arr)[:, 0]) / 2
+    mid_hip_x = (np.array(left_hip_arr)[:, 0] + np.array(right_hip_arr)[:, 0]) / 2
+    travel_dir = 1 if np.median(mid_shoulder_x - mid_hip_x) > 0 else -1
     
     np_strikefoot_frames = np.array(strikefoot_frames)
     np_toeoff_frames = np.array(toe_off_frames)
@@ -249,25 +277,13 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
     pixel_to_meter_ratio = extract_ratio(unit.M)
     pixel_to_cm_ratio = extract_ratio(unit.CM)
 
-    def extract_stride_length(gait_cycle, ankle_arr):
-        #Extracting stride length based on gait_cycles
-        stride_lengths = []
-        for start, end in gait_cycle:
-            start_pos = np.array(np.where(np_detected == start)).flatten().tolist()[0]
-            end_pos = np.array(np.where(np_detected == end)).flatten().tolist()[0]
-            ankle_cycle = np.array(ankle_arr)[start_pos: end_pos + 1]
-            peak = max(ankle_cycle[:,0])
-            #trough used to be max() as well, so peak - trough was always 0 and stride length always came out as 0
-            trough = min(ankle_cycle[:,0])
-            stride_lengths.append(peak - trough)
+    #Stride length used to be the ankle's back and forth sweep in x over a gait cycle. On a treadmill thats just how
+    #far the foot swings relative to the camera (came out ~0.7 m at 160 spm, real is ~2 m), not distance covered.
+    #Its belt speed x stride time now, worked out further down once stride time is known
 
-        return stride_lengths
-
-    avg_left_stride_length = (np.mean(np.array(extract_stride_length(extracted_left_gait_cycles, left_ankle_arr)))) * (1/pixel_to_meter_ratio)
-    avg_right_stride_length = (np.mean(np.array(extract_stride_length(extracted_right_gait_cycles, right_ankle_arr)))) * (1/pixel_to_meter_ratio)
-    #Left and right are already in metres from the 2 lines above. This used to average LEFT twice and then multiply
-    #by pixel_to_meter_ratio again, which turned the metres back into pixel-ish units
-    avg_overall_stride_length = np.mean([avg_left_stride_length, avg_right_stride_length])
+    #Vertical oscillation in real units, using the same shin calibration. Still one scale estimate (the shin
+    #measurement), so its reported next to the px one rather than replacing it
+    avg_total_oscillation_cm = avg_total_oscillation / pixel_to_meter_ratio * 100
 
     #Classifying overstrides: 
     # a) Shin Test: Checking the angle between the vertical and the shin bone. (ankle to knee). If angle > 5 degrees, then the person is overstriding
@@ -278,11 +294,16 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
 
     #Uses of both tests: shin test is to see injury risk, whereas COM is actually used to test force production. 
 
-    OFFSET_NEUTRAL_MAX_PX = (5 * pixel_to_meter_ratio)
-    OFFSET_MILD_MAX_PX = (5 * pixel_to_meter_ratio)
+    #pixel_to_meter_ratio is px PER metre, so 5 cm = 0.05 * it. These used to be 5 * it (= 5 METRES) and both the
+    #same number, so nothing was ever mild and the COM test could basically never fire
+    OFFSET_NEUTRAL_MAX_PX = (0.05 * pixel_to_meter_ratio)
+    OFFSET_MILD_MAX_PX = (0.10 * pixel_to_meter_ratio)
+    #(these are degrees, not radians)
     TIBIAL_NEUTRAL_MAX_RAD = 5 
     TIBIAL_MILD_MAX_RAD = 10
 
+    #offset_px is SIGNED now: + = heel landing ahead of the hips. A heel landing behind the hips isnt overstriding,
+    #but the old abs() counted it the same as one landing way out in front
     def _classify_offset(offset_px):
         if offset_px < OFFSET_NEUTRAL_MAX_PX:
             return overstride.NEUTRAL
@@ -292,8 +313,9 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
             return overstride.SEVERE
 
     def _classify_tibial(tibial_rad):
-        # abs() because the angle can be negative depending on running direction
-        angle = abs(tibial_rad)
+        #signed too: + = ankle out in front of the knee (shin reaching forward). The direction is already handled in
+        #calculate_tibial, so a shin leaning the other way (knee ahead of the ankle) is just neutral
+        angle = tibial_rad
         if angle < TIBIAL_NEUTRAL_MAX_RAD:
             return overstride.NEUTRAL
         elif angle < TIBIAL_MILD_MAX_RAD:
@@ -301,10 +323,12 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         else:
             return overstride.SEVERE
 
-    def calculate_tibial(shin_vector):
-        angle = np.arctan2(shin_vector[1], shin_vector[0])
-        angle = np.rad2deg(np.pi/2 - angle)
-        return angle
+    #Shin angle off vertical at touchdown. The old version did arctan2 on (knee - ankle) as if y pointed UP, but pixel y
+    #points DOWN, so a perfectly vertical shin came out as 180 deg and EVERY strike got flagged severe
+    def calculate_tibial(knee, ankle):
+        knee, ankle = np.array(knee), np.array(ankle)
+        #ankle_y - knee_y > 0 since the ankle sits below the knee. x gap is flipped into the travel direction
+        return np.rad2deg(np.arctan2(travel_dir * (ankle[0] - knee[0]), ankle[1] - knee[1]))
 
     def overstriding_classification(strikefoot_frames, heel_x_coords, knee_arr, ankle_arr):
         overstriding_COM_mild = []
@@ -316,14 +340,13 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
             ind = np.array(np.where(np_detected == frame[0])).flatten().tolist()[0]
             hip_x_c = mean_hip_x_coords[ind]
             heel_x_c = heel_x_coords[ind]
-            COM_res = _classify_offset(np.abs(hip_x_c - heel_x_c))
+            COM_res = _classify_offset(travel_dir * (heel_x_c - hip_x_c))
             if COM_res == overstride.MILD:
                 overstriding_COM_mild.append(frame)
             elif COM_res == overstride.SEVERE:
                 overstriding_COM_severe.append(frame)
 
-            shin_vector = np.array(knee_arr[ind]) - np.array(ankle_arr[ind])
-            tibial_angle = calculate_tibial(shin_vector)
+            tibial_angle = calculate_tibial(knee_arr[ind], ankle_arr[ind])
             shin_res = _classify_tibial(tibial_angle)
             if shin_res == overstride.MILD:
                 overstriding_shin_mild.append(frame)
@@ -373,24 +396,27 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
     stride_time = avg_stride_frames * seconds_per_frame
     swing_time = avg_swing_frames * seconds_per_frame
 
-    #Speed = how far one stride carries you over how long it took. Uses the metre stride length from way above
-    running_speed = avg_overall_stride_length / stride_time if stride_time > 0 else 0
+    #Speed + stride length come from the stated treadmill speed (see the docstring). stride = speed x stride time,
+    #step = speed / cadence. None when theres no speed, never a guess
+    running_speed = speed_kmh / 3.6 if speed_kmh else None
+    avg_overall_stride_length = running_speed * stride_time if running_speed and stride_time > 0 else None
+    step_length = running_speed / cadence if running_speed and cadence > 0 else None
 
-    #How much you bob up and down vs how far forward each stride takes you. Garmin/Stryd's headline efficiency metric.
-    #Recomputing stride length in raw px here so it matches the oscillation units (both are normalised px)
-    def stride_length_px(gait_cycle, ankle_arr):
-        lengths = []
-        arr = np.array(ankle_arr)
-        for start, end in gait_cycle:
-            s, e = frame_to_index(start), frame_to_index(end)
-            xs = arr[s:e + 1, 0]
-            lengths.append(max(xs) - min(xs))
-        return lengths
+    #How much you bob up and down vs how far forward each STEP takes you (Garmin's "stride length" in this ratio is
+    #really a step). Both in metres now - it used to be px oscillation over the px ankle sweep
+    vertical_ratio = (avg_total_oscillation_cm / 100) / step_length * 100 if step_length else None
 
-    px_strides = stride_length_px(extracted_left_gait_cycles, left_ankle_arr) + stride_length_px(extracted_right_gait_cycles, right_ankle_arr)
-    avg_stride_px = np.mean(px_strides)
-    #x100 so its a readable percent instead of a tiny decimal
-    vertical_ratio = (avg_total_oscillation / avg_stride_px) * 100
+    #Step time per leg = time from the OTHER foot's strike to this one. At constant belt speed step length is just
+    #speed x step time, so the speed cancels out of the symmetry index and this works without a stated speed.
+    #This is what Malisoux 2024's "step length symmetry" measures. Only alternating pairs count (a missed strike
+    #would otherwise give one leg a double length step)
+    def step_times_by_leg():
+        seq = sorted(strikefoot_frames_dict.items())
+        out = {"l": [], "r": []}
+        for (f0, s0), (f1, s1) in zip(seq, seq[1:]):
+            if s0 != s1:
+                out[s1].append(f1 - f0)
+        return out
 
     #Knee flexion at touchdown. joint_angle gives 180 for a straight leg so i flip it into "how bent". A near-straight
     #knee here is the stiff/locked landing everyone warns about - but im reporting the number, not throwing an alarm
@@ -431,13 +457,19 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
             excursions.append(max(flexions) - flexions[0])
         return excursions
 
-    #Hip extension at toe-off = the drive angle. Trunk(shoulder)-hip-thigh(knee). Bigger = more of the leg trailing
-    #behind you at push off, which is the propulsion youre looking for
+    #Hip extension at toe-off = the drive angle: how far the thigh trails BEHIND the line of the trunk at push off.
+    #0 = thigh in line with the trunk, + = behind it (extension), - = still in front (flexed). It used to be the
+    #unsigned shoulder-hip-knee angle (~175), which cant tell 5 deg of extension from 5 deg of flexion
     def hip_extension_at_toeoff(toeoff_frames, shoulder_arr, hip_arr, knee_arr):
         angles = []
         for frame_tuple in toeoff_frames:
             ind = frame_to_index(frame_tuple[0])
-            angles.append(joint_angle(shoulder_arr[ind], hip_arr[ind], knee_arr[ind]))
+            trunk_down = np.array(hip_arr[ind]) - np.array(shoulder_arr[ind])
+            thigh = np.array(knee_arr[ind]) - np.array(hip_arr[ind])
+            #signed angle trunk -> thigh. with y down, a positive cross = the thigh swung towards -x, which is BEHIND a
+            #runner going +x (travel_dir 1), so * travel_dir turns it into "behind" whichever way theyre facing
+            cross = trunk_down[0] * thigh[1] - trunk_down[1] * thigh[0]
+            angles.append(travel_dir * np.rad2deg(np.arctan2(cross, np.dot(trunk_down, thigh))))
         return angles
 
     #Average trunk lean off vertical across the whole clip. shoulder-above-hip vector vs straight up.
@@ -453,9 +485,10 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
             leans.append(np.rad2deg(np.arctan2(dx, dy)))
         return np.mean(np.abs(leans))
 
-    diagnose_knee_flexion_timing(detected_frames, strikefoot_frames_left, strikefoot_frames_right,
-                                 left_hip_arr, left_knee_arr, left_ankle_arr,
-                                 right_hip_arr, right_knee_arr, right_ankle_arr)
+    if DEBUG_PLOTS:
+        diagnose_knee_flexion_timing(detected_frames, strikefoot_frames_left, strikefoot_frames_right,
+                                     left_hip_arr, left_knee_arr, left_ankle_arr,
+                                     right_hip_arr, right_knee_arr, right_ankle_arr)
 
     left_knee_flexion = np.mean(knee_flexion_at_contact(strikefoot_frames_left, left_hip_arr, left_knee_arr, left_ankle_arr))
     right_knee_flexion = np.mean(knee_flexion_at_contact(strikefoot_frames_right, right_hip_arr, right_knee_arr, right_ankle_arr))
@@ -486,8 +519,11 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         #Leg length ~ 53% of standing height, the classic anthropometric shortcut so i dont need another keypoint measure
         leg_length = 0.53 * height
         #How much the "leg spring" compresses over contact. Needs speed since the leg also sweeps backwards while loaded
-        delta_L = leg_length - np.sqrt(leg_length ** 2 - (running_speed * t_c / 2) ** 2) + com_vertical_drop
-        leg_stiffness = peak_vgrf / delta_L if delta_L > 0 else None
+        #(skipped without a stated speed, the old video "speed" was the ankle sweep)
+        #(and only while the stride sweep is shorter than the leg, otherwise the sqrt goes negative = garbage inputs)
+        if running_speed and running_speed * t_c / 2 < leg_length:
+            delta_L = leg_length - np.sqrt(leg_length ** 2 - (running_speed * t_c / 2) ** 2) + com_vertical_drop
+            leg_stiffness = peak_vgrf / delta_L if delta_L > 0 else None
 
     #Symmetry indices. Standard SI: 0% = perfectly even, climbs as the two legs diverge. abs so it doesnt care
     #which side is bigger. Heads up - from a single side view the far leg is half hidden so treat these as low
@@ -496,10 +532,13 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         denom = 0.5 * (left + right)
         return abs(left - right) / denom * 100 if denom != 0 else 0
 
-    stride_length_symmetry = symmetry_index(avg_left_stride_length, avg_right_stride_length)
+    steps = step_times_by_leg()
+    stride_length_symmetry = symmetry_index(np.mean(steps["l"]), np.mean(steps["r"])) if steps["l"] and steps["r"] else None
     oscillation_symmetry = symmetry_index(avg_left_side_oscillation, avg_right_side_oscillation)
-    knee_flexion_symmetry = symmetry_index(left_knee_flexion, right_knee_flexion)
-    foot_strike_symmetry = symmetry_index(left_foot_strike_angle, right_foot_strike_angle)
+    #Angles get a plain left-right DIFFERENCE in degrees instead of the % index. The % divides by the mean angle, so
+    #small angles blow it up (13.6 vs 17.8 deg knee = 27%) and it goes meaningless/negative once an angle crosses 0
+    knee_flexion_asymmetry = abs(left_knee_flexion - right_knee_flexion)
+    foot_strike_asymmetry = abs(left_foot_strike_angle - right_foot_strike_angle)
 
     #Bundling everything into one dict so the RAG layer just gets a flat bag of numbers to retrieve + interpret.
     #Storing the raw continuous values on purpose (not buckets) - the normative ranges + wording live in the RAG,
@@ -510,6 +549,7 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         "Average GCT (s)": average_gct,
         "Average Flight Time (s)": average_flight_time,
         "Average Vertical Oscillation (px)": avg_total_oscillation,
+        "Average Vertical Oscillation (cm)": avg_total_oscillation_cm,
         "Average Stride Length (m)": avg_overall_stride_length,
         "Left Foot Overstrides": left_foot_overstrides,
         "Right Foot Overstrides": right_foot_overstrides,
@@ -539,12 +579,35 @@ def calculate_metrics(strikefoot_frames_dict:dict, toe_off_frames_dict:dict, det
         #symmetry
         "Stride Length Symmetry (%)": stride_length_symmetry,
         "Vertical Oscillation Symmetry (%)": oscillation_symmetry,
-        "Knee Flexion Symmetry (%)": knee_flexion_symmetry,
-        "Foot Strike Symmetry (%)": foot_strike_symmetry,
+        "Knee Flexion Asymmetry (deg)": knee_flexion_asymmetry,
+        "Foot Strike Angle Asymmetry (deg)": foot_strike_asymmetry,
+        #anything that makes the numbers above untrustworthy (slow motion, too few steps). Plain sentences for the report
+        "Warnings": warnings,
     }
 
-res = calculate_metrics(d_frame_preds_legs_indices, u_frame_preds_legs_indices, valid_frames, cap, non_normal_kpts, 0.4, 1.78, 70)
-print(res)
+#THE entry point for one upload: video -> pose -> side correction -> LSTM events -> metrics dict. No windows, no
+#prompts (side correction is automatic, see normalised_keypoints.ANCHOR_CLICK). Keypoints are cached per video in
+#ml/weights so a re-run on the same file is quick.
+#  shin_length_m, height_m : runner's measurements (shin = knee joint to ankle joint), drive the px -> m scale
+#  mass_kg                 : optional, only for the stiffness numbers
+#  speed_kmh               : optional, the stated treadmill speed (stride length, speed, vertical ratio, leg stiffness)
+#  out_path                : optional, also writes the dict there as json
+def analyse_video(video_dir, shin_length_m, height_m, mass_kg=None, speed_kmh=None, out_path=None):
+    d_frames, u_frames, cap, valid_frames, non_normal_kpts = run_video_inference(video_dir)
+    try:
+        res = calculate_metrics(d_frames, u_frames, valid_frames, cap, non_normal_kpts, shin_length_m, height_m,
+                                mass_kg, speed_kmh)
+    finally:
+        cap.release()
+    if out_path:
+        with open(out_path, "w") as file:
+            json.dump(res, file, indent=4, cls=NumpyEncoder)
+    return res
 
-with open("/Users/abhinavarora/Desktop/CadenceCV/evaluate_metrics.json", "w") as file:
-    json.dump(res, file, indent=4, cls=NumpyEncoder)
+
+if __name__ == "__main__":
+    #Same test run as always: Video18, 0.4 m shin, 1.78 m, 70 kg. 10 km/h is the RAG sample intake's stated speed
+    from footnet_inference import test_video_dir
+    res = analyse_video(test_video_dir, 0.4, 1.78, 70, speed_kmh=10.0,
+                        out_path=os.path.join(ROOT, "evaluate_metrics.json"))
+    print(json.dumps(res, indent=4, cls=NumpyEncoder))

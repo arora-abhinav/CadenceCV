@@ -19,10 +19,10 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 engine = create_engine(DATABASE_URL, echo=True)
 
 #My preferred way of operating with sql alchemy is to write stuff in raw plain text
-with open("/Users/abhinavarora/Desktop/CadenceCV/ml/rag/corpus_chunks.json", "r") as file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus_chunks.json"), "r") as file:
     chunks = json.load(file)
 
-with open("/Users/abhinavarora/Desktop/CadenceCV/ml/rag/documents.json", "r") as file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "documents.json"), "r") as file:
     documents = json.load(file)
 
 #Papers go in FIRST. chunks.pmcid is a FK onto documents(pmcid), so the parent rows have to exist

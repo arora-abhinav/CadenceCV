@@ -10,7 +10,8 @@ from utils.obtain_metrics import compute_all_metrics
 from utils.numpy_encoder import NumpyEncoder
 from side_correction import correct_side_auto, FLIP_IDX
 
-data_dir = "/Users/abhinavarora/Desktop/CadenceCV/ml/data"
+#archived with YOLO: reads + writes the YOLO data in archive/yolo/data/ (the hand labels stay in ml/data/)
+data_dir = "/Users/abhinavarora/Desktop/CadenceCV/archive/yolo/data"
 
 with open(f"{data_dir}/frame_by_frame_keypoint_data.json", "r") as file:
     data = json.load(file)
@@ -21,7 +22,7 @@ for x in data:
     v = x["video"].split(".")[0]
     v_dict.setdefault(v, []).append(x)
 
-with open(f"{data_dir}/strikefoot_data.json", "r") as file:
+with open("/Users/abhinavarora/Desktop/CadenceCV/ml/data/strikefoot_data.json", "r") as file:
     strikefoot_data = json.load(file)
 
 

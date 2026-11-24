@@ -23,10 +23,10 @@ engine = create_engine(DATABASE_URL, echo=True)
 #rows that ALREADY exist to whatever the json now says (e.g. i backfilled design/n_participants on the
 #documents, or re-chunked and the text/embedding changed). INSERT..ON CONFLICT DO NOTHING skips existing
 #rows, so it cant push corrections - thats why the updates live here.
-with open("/Users/abhinavarora/Desktop/CadenceCV/ml/rag/corpus_chunks.json", "r") as file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus_chunks.json"), "r") as file:
     chunks = json.load(file)
 
-with open("/Users/abhinavarora/Desktop/CadenceCV/ml/rag/documents.json", "r") as file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "documents.json"), "r") as file:
     documents = json.load(file)
 
 

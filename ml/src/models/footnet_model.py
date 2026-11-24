@@ -1,10 +1,9 @@
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+WEIGHTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../weights"))
 from torch import nn
 from torch.utils.data import Dataset, DataLoader
 import torch
-from scipy.stats import zscore
-from collections import deque
 import numpy as np
 import json
 import pandas as pd
@@ -12,150 +11,8 @@ import torch
 import pickle
 
 
-def configure_data(strike_df, frame_by_frame_path, fit_scaler=True, scaler_means=None, scaler_stds=None):
-    lstm_metrics = ["ankle_x_vel", "tibial_angle", "shin_velocity", "ankle_y_vel", "ankle_x_dist"]
-    footnet_metrics = lstm_metrics + ["u_frame", "video", "frame", "side"]
-
-    #Dropping the rows where any of the footnet metrics dont exist doesn't exist (That is the only thing that doesn't exist)
-    strike_df = strike_df[footnet_metrics].dropna(axis=0, how='any').copy()
-
-    #First step: Separate the strike_df by video into different dfs
-    dfs_to_merge = []
-    for v in strike_df["video"].unique():
-        df = strike_df[strike_df["video"] == v][footnet_metrics].copy()
-        #Now, sorting items by leg, then frame. This is important to label contact and non-contact strikes effectively
-        df.sort_values(by=["side", "frame"], ascending=True, inplace=True)
-        dfs_to_merge.append(df)
-
-    footnet_training_df = pd.concat(dfs_to_merge, axis=0).reset_index(drop=True)
-
-    #Now, obtaining the data from frame_by_frame_data.json
-    with open(frame_by_frame_path, "r") as file:
-        data = json.load(file)
-
-    video_metric_df = pd.DataFrame(data).dropna(axis = 0, how="any")
-
-    video_metric_df.loc[video_metric_df["side"] == "left", "side"] = "L"
-    video_metric_df.loc[video_metric_df["side"] == "right", "side"] = "R"
-
-    #Applying z_score normalisation to specific columns in video_metric_df. In accordance with FootNet's research
-    #fit_scaler=True for training data, False for test data (use training stats)
-    if fit_scaler:
-        scaler_means = video_metric_df[lstm_metrics].mean()
-        scaler_stds = video_metric_df[lstm_metrics].std()
-
-    video_metric_df[lstm_metrics] = (
-        video_metric_df[lstm_metrics] - scaler_means
-    ) / scaler_stds
-
-    #Now, adding a column to video_metric_df to indicate where there is contact and no contact between the ground
-    #Non-contact points: each row in footnet_training_df's u and d frames (between those frames)
-    #Contact points: done via obtaining the previous same-side row's d frame and the current row's u frame
-    #Initialsing label values to None -> Indicates there isn't enough info to fill in contact or no contact
-    video_metric_df["label"] = None
-    gait_cycle_boundaries = []
-
-    for i, (index, row) in enumerate(footnet_training_df.iterrows()):
-        # Non-contact points
-        video_metric_df.loc[
-            (video_metric_df["video"] == row["video"]) &
-            (video_metric_df["frame"] >= row["u_frame"]) &
-            (video_metric_df["frame"] < row["frame"]) &
-            (video_metric_df["side"] == row["side"]),
-            "label"
-        ] = 0
-
-        # Contact points — find previous strike of same video + same side
-        same_side_prev = footnet_training_df[
-            (footnet_training_df["video"] == row["video"]) &
-            (footnet_training_df["side"] == row["side"]) &
-            (footnet_training_df["frame"] < row["frame"])
-        ]
-
-        if not same_side_prev.empty:
-            prev_row = same_side_prev.iloc[-1]
-            video_metric_df.loc[
-                (video_metric_df["video"] == row["video"]) &
-                (video_metric_df["frame"] >= prev_row["frame"]) &
-                (video_metric_df["frame"] < row["u_frame"]) &
-                (video_metric_df["side"] == row["side"]),
-                "label"
-            ] = 1
-
-            # Capture the full cycle boundary directly here
-            gait_cycle_boundaries.append({
-                "video": row["video"],
-                "side": row["side"],
-                "start_frame": prev_row["frame"],
-                "end_frame": row["frame"] - 1
-            })
-
-    # Remove cycles where end_frame < start_frame (invalid)
-    valid_cycles = [c for c in gait_cycle_boundaries if c['end_frame'] >= c['start_frame']]
-
-    Q1 = 19
-    Q3 = 27
-    IQR = Q3 - Q1  # 8
-    upper_bound = Q3 + 1.5 * IQR  # 27 + 12 = 39
-    lower_bound = max(1, Q1 - 1.5 * IQR)  # at least 1 frame
-
-    filtered_cycles = [c for c in valid_cycles if lower_bound <= (c['end_frame'] - c['start_frame']) <= upper_bound]
-
-    #Now, obtaining the rows for each cycle:
-    video_metric_df = video_metric_df.reset_index(drop=True)
-    actual_cycles = []
-
-    for cycle in filtered_cycles:
-        df = video_metric_df[
-            (video_metric_df["video"] == cycle["video"]) &
-            (video_metric_df["side"] == cycle["side"]) &
-            (video_metric_df["frame"] >= cycle["start_frame"]) &
-            (video_metric_df["frame"] <= cycle["end_frame"])
-        ].copy()
-        #Sorting to ensure frames are in chronological order
-        df.sort_values(by=["frame"], axis=0, inplace=True)
-        labels = deque(df["label"].tolist())
-        actual_cycles.append((df[lstm_metrics], labels))
-
-    #The resampling num, which is the number of timesteps the strikefoot detection LSTM will have
-    resampling_num = 40
-
-    #iterate again to resample to size resampling_num (in this case 40)
-    #Mask array required to tell which ones are 0 padded: for both the labels and the gait_cycle
-    all_features = []
-    all_masks = []
-    all_labels = []
-
-    for gait_cycle, labels in actual_cycles:
-        gait_cycle = gait_cycle.copy()
-        gait_cycle_len = len(gait_cycle)
-        mask_array = [True] * resampling_num
-        pad_amount = resampling_num - gait_cycle_len
-
-        for i in range(pad_amount):
-            #Zeros for each feature
-            mask_array[i] = False
-            #A new 5th zero for the 5th feature
-            gait_cycle.loc[-1] = [0, 0, 0, 0, 0]
-            labels.appendleft(-1)
-            gait_cycle.index += 1
-            gait_cycle.sort_index(inplace=True)
-            gait_cycle.reset_index(drop=True, inplace=True)
-
-        all_features.append(gait_cycle.to_numpy())
-        all_labels.append(list(labels))
-        all_masks.append(mask_array)
-
-    #Finally converting to a tensor:
-    all_features = torch.from_numpy(np.array(all_features)).float()
-    all_labels = torch.from_numpy(np.array(all_labels))
-    all_masks = torch.from_numpy(np.array(all_masks))
-
-    return all_features, all_labels, all_masks, scaler_means, scaler_stds
-
-
 def configure_data_sliding_window(strike_df, frame_by_frame_path, fit_scaler=True, scaler_means=None, scaler_stds=None):
-    #Sliding-window version of configure_data. Instead of building one padded window per labelled
+    #Replaced the old per gait cycle configure_data. Instead of building one padded window per labelled
     #gait cycle, it slides a fixed 40-frame contiguous window (stride 2) over each video/side
     #sequence — exactly the windowing obtain_metrics.configure_data uses at inference time — so the
     #LSTM trains on the same kind of input it sees at inference. Frames that fall outside a labelled
@@ -337,10 +194,21 @@ class LSTM_custom(nn.Module):
 #Importing it (e.g. from footnet_inference) pulls in the classes/configure_data above WITHOUT
 #retraining or overwriting the saved weights.
 if __name__ == "__main__":
-    from training.data_loader import training_df, testing_df, testing_video_strings
-    #Uncorrected per-frame features, same reason as in training/data_loader.py. The side corrected version is
-    #normalised_frame_by_frame_data_side_corrected.json if that experiment needs to be rerun (swap BOTH paths)
-    frame_by_frame_path = "/Users/abhinavarora/Desktop/CadenceCV/ml/data/normalised_frame_by_frame_data.json"
+    #Everything below this (features, windows, seed, epochs, lr, threshold) is the same as it was for YOLO - only the
+    #data going in + the file names coming out changed.
+    #python footnet_model.py [--side-corrected]
+    import argparse
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from utils.pose_backend import POSE_BACKEND
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--side-corrected", action="store_true")
+    args = ap.parse_args()
+    from training.data_loader import load_split, data_paths
+    training_df, testing_df = load_split(args.side_corrected)
+    #Uncorrected per-frame features by default, same reason as in training/data_loader.py
+    _, frame_by_frame_path = data_paths(args.side_corrected)
+    #weights tag = what footnet_inference.run_inference(weights_backend=...) loads, e.g. footnet_lstm_best_rtmpose.pth
+    weights_tag = POSE_BACKEND + ("_sidecorrected" if args.side_corrected else "")
     from sklearn.metrics import classification_report
 
     #This is for adding a 5th feature: ankle dist. The ankle dist feature is essentially testing to
@@ -378,7 +246,7 @@ if __name__ == "__main__":
     )
 
     print(test_features)
-    with open("/Users/abhinavarora/Desktop/CadenceCV/ml/weights/scaler_means_and_dev.pkl", "wb") as file:
+    with open(os.path.join(WEIGHTS_DIR, f"scaler_means_and_dev_{weights_tag}.pkl"), "wb") as file:
         pickle.dump({"Means": means, "Stds": stds}, file)
 
     #CustomDataLoader takes (features, masks, labels). These used to be passed as (features, labels, masks), which
@@ -459,7 +327,7 @@ if __name__ == "__main__":
     all_preds = torch.cat(all_preds).numpy()
     all_true = torch.cat(all_true).numpy()
 
-    torch.save(model.state_dict(), "/Users/abhinavarora/Desktop/CadenceCV/ml/weights/footnet_lstm_best.pth")
+    torch.save(model.state_dict(), os.path.join(WEIGHTS_DIR, f"footnet_lstm_best_{weights_tag}.pth"))
 
     print(classification_report(all_true, all_preds, target_names=["non-contact", "contact"]))
 

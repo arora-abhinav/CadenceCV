@@ -1,40 +1,24 @@
 import numpy as np
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from utils.video_extracter import extract_keypoints
 import torch
 import pandas as pd 
 from collections import deque
 import cv2
 import json
 
-def compute_all_metrics(video_dir: str = None, coords=None):
-
-    if video_dir is not None:
-        coords = extract_keypoints(video_dir)
-        left_ankle_arr  = coords['left_ankle']
-        right_ankle_arr = coords['right_ankle']
-        left_hip_arr = coords['left_hip']
-        right_hip_arr = coords['right_hip']
-        left_knee_arr = coords['left_knee']
-        right_knee_arr = coords['right_knee']
-        left_shoulder_arr = coords['left_shoulder']
-        right_shoulder_arr = coords['right_shoulder']
-        frames = coords["Frames"]
-        frame_count = coords["Frame Count"]
-        duration = coords["Duration"]
-    
-    #This is to solely construct a frame_by_frame_dict using normalised keypoints
-    else:
-        left_ankle_arr  = coords["left_ankle_coords"]
-        right_ankle_arr = coords["right_ankle_coords"]
-        left_hip_arr = coords["left_hip_coords"]
-        right_hip_arr = coords["right_hip_coords"]
-        left_knee_arr = coords["left_knee_coords"]
-        right_knee_arr = coords["right_knee_coords"]
-        left_shoulder_arr = coords["left_shoulder_coords"]
-        right_shoulder_arr = coords["right_shoulder_coords"]
-        frames = coords["frames"]
+def compute_all_metrics(coords):
+    #coords = bbox normalised keypoints that were already pulled out upstream. The old video_dir path that ran
+    #YOLO from in here is gone, everything passes coords= now
+    left_ankle_arr  = coords["left_ankle_coords"]
+    right_ankle_arr = coords["right_ankle_coords"]
+    left_hip_arr = coords["left_hip_coords"]
+    right_hip_arr = coords["right_hip_coords"]
+    left_knee_arr = coords["left_knee_coords"]
+    right_knee_arr = coords["right_knee_coords"]
+    left_shoulder_arr = coords["left_shoulder_coords"]
+    right_shoulder_arr = coords["right_shoulder_coords"]
+    frames = coords["frames"]
 
 
     # Runner travel direction, detected from forward trunk lean: the shoulder sits ahead of
@@ -170,10 +154,7 @@ def compute_all_metrics(video_dir: str = None, coords=None):
                 'side': side,
             })
 
-    if video_dir is not None:
-        return results, frame_count, duration, right_hip_arr, left_hip_arr, right_ankle_arr, left_ankle_arr, right_knee_arr, left_knee_arr, direction_label
-    else:
-        return results
+    return results
 
 #Mimics some functionality of the combined_labeller's configure_data. But, that script's data relied on distinguished gait cycles
 #that were obtained via strikefoot data and then resampled to a size of 40 frames per gait cycle. Since that cannot happen anymore

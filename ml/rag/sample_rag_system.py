@@ -50,9 +50,26 @@ from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer, util
 from sqlalchemy import create_engine, text
 
+from reference_values import compare_to_reference, notable_findings
+
+#The intake used to ride along inside the sample metrics dict above, and got thrown away the moment the real
+#metrics were loaded below - so the report never saw the pain/mileage. Its pulled out into its own dict now.
+#profile = what the reference equations need. SAMPLE values: height/mass match what inference_metrics.py uses,
+#age/sex/speed are placeholders until the frontend actually asks the runner. speed_kmh is the STATED treadmill
+#speed - the video one (Running Speed (m/s)) comes off the ankle sweep and isnt a real speed yet
+INTAKE = {
+    "profile": {"sex": "male", "age": 25, "height_m": 1.78, "mass_kg": 70.0, "speed_kmh": 10.0},
+    **metrics["intake"],
+}
+
 #Overriding the metrics for now
-with open("/Users/abhinavarora/Desktop/CadenceCV/evaluate_metrics.json", "r") as file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../evaluate_metrics.json"), "r") as file:
     metrics = json.load(file)
+
+#Comparing against the published reference values HERE, in code, before any retrieval. The retrievers cant judge
+#if 266 ms is short (bm25 matches the literal number, the encoder barely encodes magnitude), so they only ever
+#see the conclusions this produces
+reference_report = compare_to_reference(metrics, INTAKE["profile"])
 
 load_dotenv(override=True)
 API_KEY = os.environ["ANTHROPIC_API_KEY"]
@@ -73,6 +90,14 @@ else:
 OUT = Path("ml/rag/rag artifcats/queries.json")
 
 SYSTEM = """
+Each input item is a FINDING about one runner: either a gait metric that sits
+outside the usual range for their speed, sex, age and body size, or something
+the runner reported (pain, a change in training). For each finding, write the
+passage a paper would contain if it had studied runners WITH that characteristic,
+e.g. "runners with short ground contact times", "runners with anterior knee pain".
+Name the characteristic and use the metric's aliases, so both a lexical and a
+semantic search can match it.
+
 Write 2-3 sentences in the register of a DISCUSSION section of a
 biomechanics paper — where findings are interpreted, not where methods
 are described.
@@ -87,7 +112,7 @@ are described.
 
 OUTPUT
 Raw JSON array only. No markdown fences, no preamble. One element per input
-metric, same order:
+finding, same order, with metric_id set to the finding's finding_id:
 [{"metric_id": "...", "passage": "..."}]
 
 - Report that a relationship WAS EXAMINED. Never state what was found.
@@ -100,35 +125,31 @@ metric, same order:
 -Note: if any metrics are blank (NaN values, None values, empty arrays), simply ignore reporting them
   """
 
-ONTOLOGY = [
-    {"metric_id": "cadence",
-     "aliases": ["step rate", "stride frequency", "steps per minute"]},
-    {"metric_id": "contact_time",
-     "aliases": ["ground contact time", "stance time", "contact phase duration"]},
-    {"metric_id": "flight_time",
-     "aliases": ["aerial time", "flight phase duration", "non-contact time"]},
-    {"metric_id": "duty_factor",
-     "aliases": ["duty factor", "ratio of contact time to stride time"]},
-    {"metric_id": "stride_length",
-     "aliases": ["stride length", "step length", "stride amplitude"]},
-    {"metric_id": "vertical_oscillation",
-     "aliases": ["vertical oscillation", "centre of mass vertical displacement",
-                 "vertical excursion"]},
-    {"metric_id": "vertical_ratio",
-     "aliases": ["vertical ratio", "vertical oscillation normalised to step length"]},
-    {"metric_id": "overstride",
-     "aliases": ["overstriding", "foot landing position relative to the centre of mass",
-                 "braking force"]},
-    {"metric_id": "foot_strike_angle",
-     "aliases": ["foot strike angle", "foot inclination angle", "foot contact angle",
-                 "rearfoot forefoot strike pattern"]},
-    {"metric_id": "knee_flexion_contact",
-     "aliases": ["knee flexion angle at initial contact",
-                 "sagittal knee kinematics at footstrike"]},
-    {"metric_id": "trunk_lean",
-     "aliases": ["trunk lean", "trunk flexion angle", "forward postural lean",
-                 "trunk inclination"]},
-]
+#The fixed ONTOLOGY (every metric, every run, regardless of the runner) is gone. Queries are built only from what
+#is actually notable for THIS runner: the metrics reference_values.py flagged + what they told us in the intake.
+#Typical metrics dont get a query on purpose - they'd just eat retrieval slots with literature nobody needs
+def build_findings(reference_report, intake):
+    findings = notable_findings(reference_report)
+
+    pain = intake.get("pain")
+    if pain:
+        findings.append({
+            "finding_id": "intake_pain",
+            "metric": f"{pain['location'].replace('_', ' ')} pain",
+            "aliases": ["running-related injury", "pain during running", "gait retraining for pain"],
+            "direction": f"{pain['side']} side for {pain['duration']}, aggravated by {pain['aggravated_by']}",
+        })
+
+    #a big jump in weekly distance is the classic overuse driver, its worth its own search
+    km_change = intake.get("weekly_km_change_pct")
+    if km_change is not None and km_change >= 10:
+        findings.append({
+            "finding_id": "intake_training_load",
+            "metric": "rapid increase in weekly running distance",
+            "aliases": ["training load", "running volume", "training load progression", "injury risk"],
+            "direction": f"weekly distance up {km_change}%",
+        })
+    return findings
 
 
 def _load_doc_headers():
@@ -256,6 +277,20 @@ and leave the runner to decide. Resolve it for THIS runner, in this order:
    assertive.
 4. Neither pain nor goal → describe what you measured, prescribe nothing.
 
+USING THE REFERENCE COMPARISON
+REFERENCE_COMPARISON has already compared some metrics against published
+reference values for runners of this speed, sex, age and body size. It is
+the ONLY basis for calling a number high, low or normal.
+- Call a metric unusual only if its flag says "low", "high" or "above typical
+  range". "typical" means unremarkable — do not present it as a problem.
+- Metrics listed under no_reference have nothing to compare against. You may
+  describe them; never call them high, low, good or bad.
+- estimated: true means the value is modelled from contact and flight times,
+  not measured. Say so if you mention it.
+- Repeat any warnings that apply (e.g. speed outside the reference range).
+- The profile (age, sex, height, mass, speed) comes from INTAKE. Use the
+  intake's pain and training history for the conflict-resolution order above.
+
 READING THE EVIDENCE
 Each chunk carries a header with author, year, design, sample size, and
 population. Use it.
@@ -320,9 +355,11 @@ def generate_report(metrics, dense, sparse):
                 seen[m["text"]] = m["text"]
     corpus = list(seen.values())
 
-    #the model gets exactly two things: the measured numbers + the retrieved literature (per the system prompt)
+    #the model gets the measured numbers, how they compare to reference values, what the runner told us, and the
+    #retrieved literature. INTAKE used to never reach it (it got overwritten), so the pain-first rules couldnt fire
     user_content = json.dumps(
-        {"MEASURED": metrics, "RETRIEVED_CHUNKS": corpus},
+        {"MEASURED": metrics, "REFERENCE_COMPARISON": reference_report, "INTAKE": INTAKE,
+         "RETRIEVED_CHUNKS": corpus},
         indent=2, ensure_ascii=False,
     )
 
@@ -341,13 +378,38 @@ def generate_report(metrics, dense, sparse):
     return report
 
 
+def print_reference_report(report):
+    #so i can see what the comparison decided before any of the LLM steps run
+    print("\n########## REFERENCE COMPARISON ##########")
+    for w in report["warnings"]:
+        print("WARNING:", w)
+    for metric_id, c in report["compared"].items():
+        tag = " (estimated)" if c["estimated"] else ""
+        print(f"{c['name']:38s} {c['measured']:>9} vs expected {c['expected_for_this_runner']:>9} {c['unit']:9s}"
+              f" -> {c['percentile']:>3}th percentile, {c['flag']}{tag}")
+    for key, s in report["symmetry"].items():
+        print(f"{key:38s} {s['measured_pct']:>9}% vs typical {s['reference_iqr_pct']} -> {s['flag']}")
+    print(f"{len(report['no_reference'])} metrics have no reference (described only, never called high/low)")
+
+
 def main():
+    print_reference_report(reference_report)
+    findings = build_findings(reference_report, INTAKE)
+    print("\nfindings worth searching for:", [f["finding_id"] for f in findings])
+
+    #nothing unusual + nothing reported = nothing to look up. the report then just describes what was measured
+    #(rule 4 in REPORT_SYSTEM), so dont burn a haiku call or pull random literature
+    if not findings:
+        passages, dense, sparse = [], {}, {}
+        generate_report(metrics, dense, sparse)
+        return passages
+
     resp = client.messages.create(
         model="claude-haiku-4-5-20251001",
         max_tokens=3000,
         system=SYSTEM,
         messages=[
-            {"role": "user", "content": json.dumps({"metrics": ONTOLOGY})},
+            {"role": "user", "content": json.dumps({"findings": findings})},
             {"role": "assistant", "content": "["},  # prefill: forces raw JSON
         ],
     )
@@ -355,8 +417,8 @@ def main():
     raw = "[" + resp.content[0].text
     passages = json.loads(raw)
 
-    # guard against hallucinated or dropped metric_ids
-    want = {m["metric_id"] for m in ONTOLOGY}
+    # guard against hallucinated or dropped finding ids
+    want = {f["finding_id"] for f in findings}
     got = {p["metric_id"] for p in passages}
     if want != got:
         raise ValueError(f"missing: {want - got}  unexpected: {got - want}")
