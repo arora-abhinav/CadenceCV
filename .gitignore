@@ -16,3 +16,12 @@ ml/rag/papers
 ml/rag/transformer_models/
 test.py
 archive/yolo/weights/
+
+# backend
+.env.*
+!.env.example
+!.env.*.example
+backend/infra/terraform/.terraform/
+backend/infra/terraform/*.tfstate*
+backend/infra/terraform/*.tfvars
+backend/infra/terraform/.terraform.lock.hcl.bak

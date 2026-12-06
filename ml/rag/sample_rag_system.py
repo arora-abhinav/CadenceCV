@@ -44,7 +44,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from anthropic import Anthropic
+from anthropic import AnthropicBedrockMantle
 from dotenv import load_dotenv
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer, util
@@ -62,18 +62,18 @@ INTAKE = {
     **metrics["intake"],
 }
 
-#Overriding the metrics for now
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../evaluate_metrics.json"), "r") as file:
-    metrics = json.load(file)
+#Loading/overriding the metrics with evaluate_metrics.json + the reference comparison used to happen right here at
+#import, so importing this file (which the rag service does) ran a whole sample analysis. Theyre in main() now
 
-#Comparing against the published reference values HERE, in code, before any retrieval. The retrievers cant judge
-#if 266 ms is short (bm25 matches the literal number, the encoder barely encodes magnitude), so they only ever
-#see the conclusions this produces
-reference_report = compare_to_reference(metrics, INTAKE["profile"])
-
-load_dotenv(override=True)
-API_KEY = os.environ["ANTHROPIC_API_KEY"]
-client = Anthropic(api_key=API_KEY)
+#override=False so a real env var (railway/docker) wins over whatever is sitting in a local .env
+load_dotenv(override=False)
+#Bedrock instead of the claude api. AnthropicBedrockMantle is the messages-api endpoint on bedrock, same request
+#shape as before. creds come off the usual aws chain (AWS_ACCESS_KEY_ID/SECRET, an instance role, or
+#AWS_BEARER_TOKEN_BEDROCK), region off AWS_REGION
+client = AnthropicBedrockMantle(aws_region=os.getenv("AWS_REGION", "us-east-1"))
+#same two models as on the claude api, just with bedrocks anthropic. prefix. env vars so i can swap without a redeploy
+QUERY_MODEL = os.getenv("BEDROCK_QUERY_MODEL", "anthropic.claude-haiku-4-5")
+REPORT_MODEL = os.getenv("BEDROCK_REPORT_MODEL", "anthropic.claude-sonnet-5")
 
 #Same postgres/pgvector db the chunks got written into
 engine = create_engine(os.getenv("DATABASE_URL"))
@@ -87,7 +87,9 @@ else:
     encoder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
-OUT = Path("ml/rag/rag artifcats/queries.json")
+#anchored to this file now, the old cwd-relative path only worked when run from the repo root
+ARTIFACTS = Path(__file__).resolve().parent / "rag artifcats"
+OUT = ARTIFACTS / "queries.json"
 
 SYSTEM = """
 Each input item is a FINDING about one runner: either a gait metric that sits
@@ -345,7 +347,7 @@ Do not invent numbers. Every value comes from MEASURED; every claim comes
 from a chunk you were given."""
 
 
-def generate_report(metrics, dense, sparse):
+def generate_report(metrics, dense, sparse, reference_report, intake, write_artifacts=True):
     #gather every chunk both retrievers pulled, deduped by text (a chunk often lands in BOTH the dense and
     #sparse top-10). skipping RRF for now - the model just gets the raw union of what we retrieved.
     seen = {}
@@ -358,13 +360,13 @@ def generate_report(metrics, dense, sparse):
     #the model gets the measured numbers, how they compare to reference values, what the runner told us, and the
     #retrieved literature. INTAKE used to never reach it (it got overwritten), so the pain-first rules couldnt fire
     user_content = json.dumps(
-        {"MEASURED": metrics, "REFERENCE_COMPARISON": reference_report, "INTAKE": INTAKE,
+        {"MEASURED": metrics, "REFERENCE_COMPARISON": reference_report, "INTAKE": intake,
          "RETRIEVED_CHUNKS": corpus},
         indent=2, ensure_ascii=False,
     )
 
     resp = client.messages.create(
-        model="claude-sonnet-5",  #stronger model for the actual reasoning/writing step
+        model=REPORT_MODEL,  #stronger model for the actual reasoning/writing step
         max_tokens=10000,
         system=REPORT_SYSTEM,
         messages=[{"role": "user", "content": user_content}],
@@ -372,9 +374,11 @@ def generate_report(metrics, dense, sparse):
     #sonnet 5 returns an extended-thinking block FIRST, so content[0] isnt the answer. grab the text
     #block(s) explicitly and ignore the thinking - join in case the reply comes in more than one text block
     report = "".join(block.text for block in resp.content if block.type == "text")
-    Path("ml/rag/rag artifcats/report.md").write_text(report)
-    print(f"\n########## GAIT REPORT ({len(corpus)} chunks in context) ##########\n")
-    print(report)
+    #the service doesnt want files written per request, only the cli run does
+    if write_artifacts:
+        (ARTIFACTS / "report.md").write_text(report)
+        print(f"\n########## GAIT REPORT ({len(corpus)} chunks in context) ##########\n")
+        print(report)
     return report
 
 
@@ -392,20 +396,10 @@ def print_reference_report(report):
     print(f"{len(report['no_reference'])} metrics have no reference (described only, never called high/low)")
 
 
-def main():
-    print_reference_report(reference_report)
-    findings = build_findings(reference_report, INTAKE)
-    print("\nfindings worth searching for:", [f["finding_id"] for f in findings])
-
-    #nothing unusual + nothing reported = nothing to look up. the report then just describes what was measured
-    #(rule 4 in REPORT_SYSTEM), so dont burn a haiku call or pull random literature
-    if not findings:
-        passages, dense, sparse = [], {}, {}
-        generate_report(metrics, dense, sparse)
-        return passages
-
+def write_queries(findings):
+    #haiku turns each finding into a discussion-section style passage for the retrievers to match against
     resp = client.messages.create(
-        model="claude-haiku-4-5-20251001",
+        model=QUERY_MODEL,
         max_tokens=3000,
         system=SYSTEM,
         messages=[
@@ -422,6 +416,45 @@ def main():
     got = {p["metric_id"] for p in passages}
     if want != got:
         raise ValueError(f"missing: {want - got}  unexpected: {got - want}")
+    return passages
+
+
+def run_pipeline(metrics, intake):
+    #The one call per upload the rag service makes: metrics from the gpu worker + what the runner told us -> report.
+    #Same steps as main() below, minus the printing and the artifact files
+    #Comparing against the published reference values HERE, in code, before any retrieval. The retrievers cant judge
+    #if 266 ms is short (bm25 matches the literal number, the encoder barely encodes magnitude), so they only ever
+    #see the conclusions this produces
+    reference_report = compare_to_reference(metrics, intake["profile"])
+    findings = build_findings(reference_report, intake)
+    passages, dense, sparse = [], {}, {}
+    if findings:
+        passages = write_queries(findings)
+        dense = dense_retrieve(passages, top_k=10)
+        sparse = sparse_retrieve(passages, top_k=10)
+    report = generate_report(metrics, dense, sparse, reference_report, intake, write_artifacts=False)
+    return {"report": report, "reference_report": reference_report,
+            "findings": [f["finding_id"] for f in findings]}
+
+
+def main():
+    #Overriding the metrics for now
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../evaluate_metrics.json"), "r") as file:
+        metrics = json.load(file)
+    reference_report = compare_to_reference(metrics, INTAKE["profile"])
+
+    print_reference_report(reference_report)
+    findings = build_findings(reference_report, INTAKE)
+    print("\nfindings worth searching for:", [f["finding_id"] for f in findings])
+
+    #nothing unusual + nothing reported = nothing to look up. the report then just describes what was measured
+    #(rule 4 in REPORT_SYSTEM), so dont burn a haiku call or pull random literature
+    if not findings:
+        passages, dense, sparse = [], {}, {}
+        generate_report(metrics, dense, sparse, reference_report, INTAKE)
+        return passages
+
+    passages = write_queries(findings)
 
     OUT.write_text(json.dumps(passages, indent=2, ensure_ascii=False))
 
@@ -436,8 +469,8 @@ def main():
     #eyeball what dense (semantic) vs sparse (lexical) actually pull for each metric before i fuse them
     dense = dense_retrieve(passages, top_k=10)
     sparse = sparse_retrieve(passages, top_k=10)
-    Path("ml/rag/rag artifcats/retrieved_dense.json").write_text(json.dumps(dense, indent=2, ensure_ascii=False))
-    Path("ml/rag/rag artifcats/retrieved_sparse.json").write_text(json.dumps(sparse, indent=2, ensure_ascii=False))
+    (ARTIFACTS / "retrieved_dense.json").write_text(json.dumps(dense, indent=2, ensure_ascii=False))
+    (ARTIFACTS / "retrieved_sparse.json").write_text(json.dumps(sparse, indent=2, ensure_ascii=False))
 
     for label, retrieved in [("DENSE (cosine)", dense), ("SPARSE (bm25)", sparse)]:
         print(f"\n########## {label} ##########")
@@ -448,7 +481,7 @@ def main():
     print("\nwrote retrieval results to retrieved_dense.json and retrieved_sparse.json")
 
     #hand the measured numbers + the retrieved chunks to sonnet to write the actual report
-    generate_report(metrics, dense, sparse)
+    generate_report(metrics, dense, sparse, reference_report, INTAKE)
 
     return passages
 

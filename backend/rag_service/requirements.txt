@@ -1,0 +1,11 @@
+# torch comes from the CPU index in the Dockerfile (sentence-transformers would otherwise pull the CUDA wheel)
+anthropic[bedrock]==0.120.0
+sentence-transformers==5.6.1
+rank-bm25==0.2.2
+numpy==2.4.6
+SQLAlchemy==2.0.51
+psycopg2-binary==2.9.12
+fastapi==0.139.0
+uvicorn[standard]==0.49.0
+pydantic==2.13.4
+python-dotenv==1.2.2

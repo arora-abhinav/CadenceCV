@@ -6,9 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **StrideLens** (repo: CadenceCV) is a running-form analysis tool. It takes a single side-view running video (usually treadmill), detects gait events (foot strike / toe-off per leg), computes biomechanical metrics, compares them against published reference values, and generates a literature-grounded report via a RAG system. It measures and contextualises; it does not diagnose.
 
-Two halves:
+Three parts:
 1. **Vision/ML pipeline** (`ml/src/`): video → RTMPose keypoints → gait events (bi-LSTM) → metrics JSON.
 2. **RAG/report pipeline** (`ml/rag/`): metrics + runner intake → reference comparison → literature retrieval → LLM report.
+3. **Backend** (`backend/`, see `backend/README.md`): FastAPI API → S3 presigned upload + Postgres `jobs` table → SQS FIFO → EC2 GPU worker (`analyse_video`) → RAG service (`run_pipeline`, Railway) → report via `GET /jobs/{id}`. Terraform in `backend/infra/terraform/`.
 
 ## Environment
 
@@ -19,7 +20,7 @@ source .cadence_cv/bin/activate
 
 Pinned deps: `ml/requirements.txt`. Key packages: `rtmlib` + `onnxruntime` (RTMPose, CoreML execution provider), `torch`, `opencv-python`, `scipy`, `numpy`, `pandas`, `scikit-learn`, `mlflow`, `anthropic`, `sentence-transformers`, `rank_bm25`, `sqlalchemy` (+ Postgres/pgvector), `beautifulsoup4`/`lxml`, `python-dotenv`.
 
-`.env` (gitignored) must provide `ANTHROPIC_API_KEY` and `DATABASE_URL` (Postgres with pgvector).
+`.env` (gitignored) must provide `DATABASE_URL` (Postgres with pgvector) and AWS credentials for Bedrock (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `AWS_BEARER_TOKEN_BEDROCK`, plus `AWS_REGION`). The LLM calls go through `AnthropicBedrockMantle`, not the Claude API; models are `BEDROCK_QUERY_MODEL`/`BEDROCK_REPORT_MODEL` (default `anthropic.claude-haiku-4-5` / `anthropic.claude-sonnet-5`). Backend services also read `backend/.env` (template: `backend/.env.example`); the worker's env is `backend/.env.worker`, pushed to SSM.
 
 Pose extraction runs locally on the M2 via CoreML (~170 ms/frame, all 34 videos ≈ 1 h). Raw keypoints are cached per video in `ml/weights/raw_pose_cache/`, so only new videos cost time. Validate code changes on 1–2 videos.
 
@@ -50,6 +51,9 @@ python ml/tools/rtmpose_smoke_test.py
 # RAG: reference comparison -> Haiku queries -> dense+BM25 retrieval -> report
 python ml/rag/sample_rag_system.py
 python ml/rag/test_reference_values.py   # or pytest
+
+# Backend tests (moto-mocked AWS + sqlite, no credentials)
+pytest backend/tests -q
 
 # RAG corpus ingestion (JATS XML in ml/rag/papers/ -> json -> Postgres)
 python ml/rag/research_paper_parser.py   # -> documents.json
@@ -156,6 +160,7 @@ v1 scope is 11 displayed metrics; principle: no stacked estimates in user-facing
 - Slow-motion uploads (e.g. Video3, ~100 frames per step at 30 fps) break every timing metric by the slow-mo factor; `analyse_video` flags them in `Warnings` but can't correct them.
 - Side correction runs without a click by default. With `ANCHOR_CLICK = True`, the first run on a new video opens an OpenCV window (press `1`/`2` for which ankle is the left leg, `n`/→ for next, `q` to abort). The cache records which mode made it.
 - `CustomDataLoader` takes `(features, masks, labels)` in that order. Swapping them once made the LSTM learn the padding mask.
+- `pose_backend.pick_providers()` picks CUDA (EC2 worker) > CoreML (Mac) > CPU; `STRIDELENS_ORT_PROVIDER=cpu` forces CPU. The worker image installs `rtmlib --no-deps` because rtmlib pins CPU `onnxruntime`, which would clobber `onnxruntime-gpu`.
 - `ml/weights/` and `Videos/` are gitignored. Pose models are the two ONNX files in `ml/weights/rtmpose/`.
 - CoreML must use `ModelFormat: MLProgram` (set in `pose_backend.COREML_PROVIDERS`). The default NeuralNetwork format crashes on YOLOX and shifts keypoints. rtmlib can't take provider options, so the sessions are swapped in after construction.
 - The runner is the **largest** detected box, not the top-scoring one: gym videos have bystanders (Video14).

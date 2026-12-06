@@ -17,7 +17,7 @@ matplotlib==3.11.0
 mlflow==3.14.0
 
 # RAG / report
-anthropic==0.120.0
+anthropic[bedrock]==0.120.0
 sentence-transformers==5.6.1
 rank-bm25==0.2.2
 SQLAlchemy==2.0.51

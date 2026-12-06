@@ -1,0 +1,19 @@
+# GPU worker (EC2, linux x86_64 + NVIDIA). Same pins as ml/requirements.txt where they overlap.
+# torch is installed separately from the CPU index in the Dockerfile: the LSTM is tiny, only RTMPose needs the GPU,
+# and the CUDA torch wheel would add ~2.5 GB for nothing.
+# rtmlib is installed with --no-deps in the Dockerfile: it pins CPU onnxruntime, which would overwrite the GPU build.
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+opencv-python-headless==4.13.0.92
+tqdm
+numpy==2.4.6
+scipy==1.17.1
+pandas==2.3.3
+matplotlib==3.11.0
+
+# backend plumbing
+boto3==1.44.19
+SQLAlchemy==2.0.51
+psycopg2-binary==2.9.12
+httpx==0.28.1
+pydantic==2.13.4
+python-dotenv==1.2.2

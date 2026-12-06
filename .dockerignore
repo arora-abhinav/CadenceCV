@@ -1,0 +1,14 @@
+# Allowlist: the build context is the repo root for all three backend images, so only send what they COPY.
+# Without this the worker build would upload Videos/, the venv, mlflow.db and every cached pkl.
+*
+!backend/
+!ml/src/
+!ml/rag/*.py
+!ml/weights/rtmpose/
+!ml/weights/footnet_lstm_best_rtmpose.pth
+!ml/weights/scaler_means_and_dev_rtmpose.pkl
+**/__pycache__
+**/*.pyc
+backend/.env*
+backend/tests/
+backend/infra/

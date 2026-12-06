@@ -34,6 +34,27 @@ DET_SCORE_THR = 0.3
 #0.00px difference vs CPU on the smoke test frame and is ~6x faster on the detector (139ms vs 864ms)
 COREML_PROVIDERS = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "ALL"}),
                     "CPUExecutionProvider"]
+#CUDA for the EC2 gpu worker (L4 on a g6). cudnn's conv algo search is exhaustive by default which makes the first
+#frames crawl, HEURISTIC is plenty for a fixed input size
+CUDA_PROVIDERS = [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}), "CPUExecutionProvider"]
+
+
+def pick_providers():
+    #whichever accelerator this onnxruntime build actually has: cuda on the gpu box, coreml on the M2, cpu otherwise.
+    #STRIDELENS_ORT_PROVIDER=cpu forces cpu (handy for checking a gpu run against cpu)
+    import onnxruntime as ort
+    forced = os.getenv("STRIDELENS_ORT_PROVIDER", "").lower()
+    available = ort.get_available_providers()
+    if forced == "cpu":
+        return ["CPUExecutionProvider"]
+    if "CUDAExecutionProvider" in available:
+        #onnxruntime-gpu[cuda,cudnn] ships the cuda libs as pip wheels, they have to be preloaded before a session
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()
+        return CUDA_PROVIDERS
+    if "CoreMLExecutionProvider" in available:
+        return COREML_PROVIDERS
+    return ["CPUExecutionProvider"]
 
 #halpe26 -> the 21 slots. 20/21 = L/R big toe, 24/25 = L/R heel. head/neck/hip (17-19) + small toes (22/23) dropped.
 #Checked against rtmlib's halpe26 keypoint names in ml/tools/rtmpose_smoke_test.py
@@ -53,8 +74,9 @@ def load_rtmpose_models():
         det = YOLOX(DET_ONNX, model_input_size=DET_INPUT_SIZE, det_mode="human", score_thr=DET_SCORE_THR,
                     backend="onnxruntime", device="cpu")
         pose = RTMPose(POSE_ONNX, model_input_size=POSE_INPUT_SIZE, backend="onnxruntime", device="cpu")
-        det.session = ort.InferenceSession(DET_ONNX, providers=COREML_PROVIDERS)
-        pose.session = ort.InferenceSession(POSE_ONNX, providers=COREML_PROVIDERS)
+        providers = pick_providers()
+        det.session = ort.InferenceSession(DET_ONNX, providers=providers)
+        pose.session = ort.InferenceSession(POSE_ONNX, providers=providers)
         _rtm_models = (det, pose)
     return _rtm_models
 

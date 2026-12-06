@@ -1,0 +1,48 @@
+#!/bin/bash
+# Boot script for the GPU worker. The Deep Learning Base AMI already has the NVIDIA driver, docker, the nvidia
+# container toolkit and the aws cli. This installs a run script + a systemd unit that (re)starts the worker
+# container with the latest image and the env from SSM. scripts/deploy_worker.sh calls the same run script.
+set -euo pipefail
+
+mkdir -p /etc/stridelens
+cat > /usr/local/bin/stridelens-worker-run <<'RUN'
+#!/bin/bash
+set -euo pipefail
+export AWS_DEFAULT_REGION="${region}"
+umask 077
+aws ssm get-parameter --name "${env_param}" --with-decryption --query Parameter.Value --output text \
+  > /etc/stridelens/worker.env
+aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
+docker pull "${image}"
+# long stop timeout: SIGTERM lets the worker finish the video in hand before it exits
+docker rm -f stridelens-worker 2>/dev/null || true
+docker run -d --name stridelens-worker --gpus all --restart unless-stopped --stop-timeout 900 \
+  --env-file /etc/stridelens/worker.env -e AWS_REGION="${region}" \
+  --log-driver json-file --log-opt max-size=50m --log-opt max-file=3 \
+  "${image}"
+docker image prune -f
+RUN
+chmod 755 /usr/local/bin/stridelens-worker-run
+
+cat > /etc/systemd/system/stridelens-worker.service <<'UNIT'
+[Unit]
+Description=StrideLens GPU worker (pull + run container)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/stridelens-worker-run
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable stridelens-worker.service
+# fails harmlessly on the very first boot if no image has been pushed yet; deploy_worker.sh starts it later
+systemctl start stridelens-worker.service || true
